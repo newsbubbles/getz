@@ -2,6 +2,7 @@
 // from a webcam OR any video file (bundled test clips = deterministic control data).
 // VTuber-grade on purpose: per-limb direction retarget, no fingers, hips stay planted.
 import * as THREE from 'three';
+import { initPhysPuppet } from './physpuppet.js';
 
 // chains: [boneSuffix, childSuffix, lmA, lmB] — lm indices are SUBJECT-side (MediaPipe):
 // 11/12 L/R shoulder, 13/14 L/R elbow, 15/16 L/R wrist, 23/24 L/R hip, 25/26 knee, 27/28 ankle.
@@ -33,6 +34,9 @@ export function initPuppet(ctx) {
   const mirrorEl = document.getElementById('mirror');
   const smoothEl = document.getElementById('smooth');
   const assistEl = document.getElementById('assist');
+  const physEl = document.getElementById('physical');
+  const phys = initPhysPuppet(ctx);
+  physEl.onchange = () => { phys.setEnabled(physEl.checked && ctx.mode === 'puppet'); };
   const statusEl = document.getElementById('puppetStatus');
 
   for (const name of ['walk_a', 'walk_b', 'walk_c', 'walk_d', 'walk_e']) {
@@ -78,10 +82,14 @@ export function initPuppet(ctx) {
       const r = rUp.getWorldPosition(new THREE.Vector3());
       const axis = l.sub(r); axis.y = 0;
       if (axis.lengthSq() > 1e-8) {
+        const pScale = new THREE.Vector3();
+        hipsBone.parent.getWorldScale(pScale);   // FBX armatures carry 0.01 scale: bone-local units != meters
         hipsRest = {
           bone: hipsBone,
           worldQ: hipsBone.getWorldQuaternion(new THREE.Quaternion()),
           rightAxis: axis.normalize(),   // rest direction of (charLeftHip - charRightHip), horizontal
+          restPosY: hipsBone.position.y,
+          parentScaleY: pScale.y || 1,
         };
       }
     }
@@ -226,24 +234,48 @@ export function initPuppet(ctx) {
     const kBase = smoothEl.checked ? 0.35 : 1.0;
     const assist = assistEl.checked;
 
-    // BODY YAW: rotate the hips so the torso faces where the subject faces. Hip-line
-    // (charLeft-hip minus charRight-hip, landmark choice follows the mirror mapping) vs the
-    // character's rest hip axis, horizontal plane only. Raw z here (no attenuation): facing
-    // NEEDS real depth. Everything above the hips inherits the turn; limbs are applied
-    // parent-relative afterwards so they stay locked to the video's world directions.
+    // BODY ORIENTATION: full pelvis basis from the landmarks — hip line gives right-axis
+    // (raw z: facing NEEDS real depth), midhip->midshoulder gives up. Yaw is free; pitch and
+    // roll are CLAMPED to anatomical range (the pelvis is supported by legs — it tilts a
+    // little, it does not somersault on tracker noise). Limbs applied afterwards stay
+    // world-locked to the video.
     if (hipsRest) {
       const li = mirror ? 24 : 23, ri = mirror ? 23 : 24;
       const visOk = (lms[23].visibility === undefined) ||
                     (lms[23].visibility >= MIN_VIS && lms[24].visibility >= MIN_VIS);
       if (visOk) {
         const sx = mirror ? -1 : 1;
-        va.set(sx * lms[li].x, -lms[li].y, -lms[li].z);
-        vb.set(sx * lms[ri].x, -lms[ri].y, -lms[ri].z);
-        const hipDir = va.sub(vb); hipDir.y = 0;
-        if (hipDir.lengthSq() > 0.002) {
-          hipDir.normalize();
-          const qYaw = new THREE.Quaternion().setFromUnitVectors(hipsRest.rightAxis, hipDir);
-          const worldGoal = qYaw.multiply(hipsRest.worldQ);
+        va.set(sx * lms[li].x, -lms[li].y, -lms[li].z);            // charLeft hip
+        vb.set(sx * lms[ri].x, -lms[ri].y, -lms[ri].z);            // charRight hip
+        const right = va.clone().sub(vb);
+        const up = new THREE.Vector3(
+          sx * ((lms[11].x + lms[12].x) - (lms[23].x + lms[24].x)) / 2,
+          -(((lms[11].y + lms[12].y) - (lms[23].y + lms[24].y)) / 2),
+          -(((lms[11].z + lms[12].z) - (lms[23].z + lms[24].z)) / 2)
+        );
+        if (right.lengthSq() > 0.002 && up.lengthSq() > 0.002) {
+          right.normalize(); up.normalize();
+          const fwd = new THREE.Vector3().crossVectors(up, right).normalize();
+          up.crossVectors(right, fwd).normalize();                 // re-orthogonalize
+          const basis = new THREE.Matrix4().makeBasis(right, up, fwd);
+          const targetQ = new THREE.Quaternion().setFromRotationMatrix(basis);
+          // rest basis: rightAxis, +Y, and their cross
+          const rRight = hipsRest.rightAxis;
+          const rUp = new THREE.Vector3(0, 1, 0);
+          const rFwd = new THREE.Vector3().crossVectors(rUp, rRight).normalize();
+          const restBasisQ = new THREE.Quaternion().setFromRotationMatrix(
+            new THREE.Matrix4().makeBasis(rRight, rUp, rFwd));
+          let delta = targetQ.multiply(restBasisQ.invert());       // world delta rest->target
+          // split delta into yaw (about +Y) and tilt; clamp the tilt
+          const fwdW = new THREE.Vector3(0, 0, 1).applyQuaternion(delta);
+          const yawAngle = Math.atan2(fwdW.x, fwdW.z);
+          const qYaw = new THREE.Quaternion().setFromAxisAngle(rUp, yawAngle);
+          const qTilt = delta.clone().premultiply(qYaw.clone().invert());
+          const tiltAngle = 2 * Math.acos(Math.min(1, Math.abs(qTilt.w)));
+          const MAX_TILT = 0.32;                                    // ~18 deg
+          if (tiltAngle > MAX_TILT) qTilt.slerp(new THREE.Quaternion(), 1 - MAX_TILT / tiltAngle);
+          delta = qYaw.multiply(qTilt);
+          const worldGoal = delta.multiply(hipsRest.worldQ);
           hipsRest.bone.parent.updateWorldMatrix(true, false);
           const pInv = hipsRest.bone.parent.getWorldQuaternion(pq).invert();
           qGoal.copy(pInv).multiply(worldGoal);
@@ -293,12 +325,41 @@ export function initPuppet(ctx) {
       const k = /Leg|Foot/.test(suffix) ? kBase * 0.6 : kBase;
       bone.quaternion.slerp(qGoal, k);
     }
+
+    groundFeet(kBase);
+  }
+
+  // GROUNDING: the hips are SUPPORTED by the legs — plant the lowest foot on the floor and
+  // let the pelvis ride up/down. Turns floaty pose-matching into weight (hip bob for free).
+  let groundOffset = 0;
+  const footProbe = new THREE.Vector3();
+  function groundFeet(kBase) {
+    if (!hipsRest) return;
+    ctx.model.updateMatrixWorld(true);
+    let minY = Infinity;
+    for (const s of ['LeftFoot', 'RightFoot', 'LeftToeBase', 'RightToeBase']) {
+      const b = ctx.findBone(s);
+      if (!b) continue;
+      b.getWorldPosition(footProbe);
+      if (footProbe.y < minY) minY = footProbe.y;
+    }
+    if (!isFinite(minY)) return;
+    // desired hips shift so the lowest foot touches y≈0.015 (sole thickness)
+    const want = groundOffset + (0.015 - minY);
+    const clamped = Math.max(-0.6, Math.min(0.6, want));
+    groundOffset += (clamped - groundOffset) * Math.min(1, kBase * 1.6);
+    hipsRest.bone.position.y = hipsRest.restPosY + groundOffset / (hipsRest.parentScaleY || 1);
   }
 
   return {
-    update() {
+    update(dt) {
+      const dtGlobal = dt || 1 / 60;
       if (!landmarker || video.readyState < 2) return;
-      if (video.currentTime === lastVideoTime) return;
+      if (video.currentTime === lastVideoTime) {
+        // no new video frame, but physics still steps (limbs settle under gravity)
+        if (phys.active) phys.track(dtGlobal);
+        return;
+      }
       lastVideoTime = video.currentTime;
       captureRest();
       let res;
@@ -307,8 +368,12 @@ export function initPuppet(ctx) {
       } catch (e) { return; }
       const lms = res && res.worldLandmarks && res.worldLandmarks[0];
       if (lms) applyPose(identityFix(lms));
+      if (phys.active) phys.track(Math.max(dtGlobal, 1 / 120));
     },
-    enter() { if (video.src || video.srcObject) vidwrap.style.display = 'block'; },
-    exit() { video.pause(); vidPlay.textContent = 'PLAY'; stopWebcam(); },
+    enter() {
+      if (video.src || video.srcObject) vidwrap.style.display = 'block';
+      if (physEl.checked) phys.setEnabled(true);
+    },
+    exit() { video.pause(); vidPlay.textContent = 'PLAY'; stopWebcam(); phys.setEnabled(false); },
   };
 }

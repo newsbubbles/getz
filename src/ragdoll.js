@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 
 // [boneSuffix, childSuffix|null, radius] — capsule per segment; null child = fixed-length stub.
-const SEGMENTS = [
+export const SEGMENTS = [
   ['Hips',         'Spine1',        0.13],
   ['Spine1',       'Neck',          0.14],
   ['Head',         null,            0.11],
@@ -17,7 +17,7 @@ const SEGMENTS = [
   ['RightLeg',     'RightFoot',     0.06],
 ];
 // joints: child segment -> parent segment (anchored at the child bone's origin)
-const LINKS = [
+export const LINKS = [
   ['Spine1', 'Hips'], ['Head', 'Spine1'],
   ['LeftArm', 'Spine1'], ['LeftForeArm', 'LeftArm'],
   ['RightArm', 'Spine1'], ['RightForeArm', 'RightArm'],
