@@ -133,13 +133,26 @@ export function initPuppet(ctx) {
   };
   vidHide.onclick = () => { vidwrap.style.display = 'none'; };
 
-  // MediaPipe world landmarks: x image-right, y down, z toward viewer (meters, hip-origin).
-  // Character faces +Z. Map: x -> -x (so subject image-right = character -X), y -> -y, z -> -z.
-  function lmVec(lms, idx, out) {
-    if (idx === 'MIDHIP') return out.set(-(lms[23].x + lms[24].x) / 2, -(lms[23].y + lms[24].y) / 2, -(lms[23].z + lms[24].z) / 2);
-    if (idx === 'MIDSHOULDER') return out.set(-(lms[11].x + lms[12].x) / 2, -(lms[11].y + lms[12].y) / 2, -(lms[11].z + lms[12].z) / 2);
+  // MediaPipe world landmarks: x image-right, y down, z grows away from camera (meters, hip-origin).
+  // Character faces +Z (toward viewer). y -> -y, z -> -z always. The x sign must match the bone
+  // mapping: mirror ON swaps L/R bones, so subject image-right drives character world -X (x -> -x);
+  // mirror OFF keeps subject-left on character-left, which sits at world +X (x -> +x).
+  // Z is monocular depth = the noisiest axis; attenuate it so depth jitter can't scissor the legs.
+  const Z_ATTEN = 0.65;
+  function lmVec(lms, idx, out, mirror) {
+    const sx = mirror ? -1 : 1;
+    if (idx === 'MIDHIP') return out.set(sx * (lms[23].x + lms[24].x) / 2, -(lms[23].y + lms[24].y) / 2, -Z_ATTEN * (lms[23].z + lms[24].z) / 2);
+    if (idx === 'MIDSHOULDER') return out.set(sx * (lms[11].x + lms[12].x) / 2, -(lms[11].y + lms[12].y) / 2, -Z_ATTEN * (lms[11].z + lms[12].z) / 2);
     const l = lms[idx];
-    return out.set(-l.x, -l.y, -l.z);
+    return out.set(sx * l.x, -l.y, -Z_ATTEN * l.z);
+  }
+
+  // per-landmark confidence; below this, the chain HOLDS its last pose instead of flailing
+  // (kills the hallucinated far-side limb in profile footage)
+  const MIN_VIS = 0.55;
+  function chainVisible(lms, A, B) {
+    const vis = (i) => (typeof i === 'number' && lms[i].visibility !== undefined ? lms[i].visibility : 1);
+    return vis(A) >= MIN_VIS && vis(B) >= MIN_VIS;
   }
 
   const va = new THREE.Vector3();
@@ -150,15 +163,17 @@ export function initPuppet(ctx) {
   const qGoal = new THREE.Quaternion();
 
   function applyPose(lms) {
-    const chains = chainTable(mirrorEl.checked);
-    const k = smoothEl.checked ? 0.35 : 1.0;
+    const mirror = mirrorEl.checked;
+    const chains = chainTable(mirror);
+    const kBase = smoothEl.checked ? 0.35 : 1.0;
     for (const [suffix, , A, B] of chains) {
       const bone = ctx.findBone(suffix);
       if (!bone) continue;
       const r = rest.get(bone.name);
       if (!r || !r.dRestParent) continue;
-      lmVec(lms, A, va);
-      lmVec(lms, B, vb);
+      if (!chainVisible(lms, A, B)) continue;   // occluded limb: hold last pose
+      lmVec(lms, A, va, mirror);
+      lmVec(lms, B, vb, mirror);
       dTarget.copy(vb).sub(va);
       if (dTarget.lengthSq() < 1e-6) continue;
       bone.parent.updateWorldMatrix(true, false);
@@ -166,6 +181,8 @@ export function initPuppet(ctx) {
       dTarget.applyQuaternion(pq).normalize();
       qAlign.setFromUnitVectors(r.dRestParent, dTarget);
       qGoal.copy(qAlign).multiply(r.qLocal);
+      // legs get extra smoothing: their z-noise is what reads as crab-walk crossing
+      const k = /Leg|Foot/.test(suffix) ? kBase * 0.6 : kBase;
       bone.quaternion.slerp(qGoal, k);
     }
   }
