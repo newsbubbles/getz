@@ -32,6 +32,7 @@ export function initPuppet(ctx) {
   const webcamBtn = document.getElementById('webcamBtn');
   const mirrorEl = document.getElementById('mirror');
   const smoothEl = document.getElementById('smooth');
+  const assistEl = document.getElementById('assist');
   const statusEl = document.getElementById('puppetStatus');
 
   for (const name of ['walk_a', 'walk_b', 'walk_c', 'walk_d', 'walk_e']) {
@@ -147,13 +148,51 @@ export function initPuppet(ctx) {
     return out.set(sx * l.x, -l.y, -Z_ATTEN * l.z);
   }
 
-  // per-landmark confidence; below this, the chain HOLDS its last pose instead of flailing
-  // (kills the hallucinated far-side limb in profile footage)
-  const MIN_VIS = 0.55;
+  // per-landmark confidence; below this a chain is treated as OCCLUDED
+  const MIN_VIS = 0.5;
   function chainVisible(lms, A, B) {
     const vis = (i) => (typeof i === 'number' && lms[i].visibility !== undefined ? lms[i].visibility : 1);
     return vis(A) >= MIN_VIS && vis(B) >= MIN_VIS;
   }
+
+  // ---- PROFILE FIX 1: left/right identity de-swapper -----------------------------------
+  // In profile, both knees sweep the same image region every stride and the tracker can
+  // momentarily relabel left<->right (the scissor/crab artifact). Temporal continuity
+  // disambiguates: if the SWAPPED assignment matches the previous frame much better, un-swap.
+  const PAIRS = [
+    { name: 'legs', L: [25, 27, 29, 31], R: [26, 28, 30, 32] },
+    { name: 'arms', L: [13, 15, 17, 19], R: [14, 16, 18, 20] },
+  ];
+  let prevLms = null;
+  let swapCooldown = { legs: 0, arms: 0 };
+  function identityFix(lms) {
+    if (!prevLms) { prevLms = lms.map((l) => ({ x: l.x, y: l.y, z: l.z })); return lms; }
+    const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    for (const pair of PAIRS) {
+      if (swapCooldown[pair.name] > 0) { swapCooldown[pair.name]--; continue; }
+      let keep = 0, swap = 0;
+      for (let k = 0; k < pair.L.length; k++) {
+        keep += d(lms[pair.L[k]], prevLms[pair.L[k]]) + d(lms[pair.R[k]], prevLms[pair.R[k]]);
+        swap += d(lms[pair.L[k]], prevLms[pair.R[k]]) + d(lms[pair.R[k]], prevLms[pair.L[k]]);
+      }
+      if (swap < keep * 0.72 && keep - swap > 0.04) {   // clear margin -> the tracker swapped: undo it
+        for (let k = 0; k < pair.L.length; k++) {
+          const t = lms[pair.L[k]]; lms[pair.L[k]] = lms[pair.R[k]]; lms[pair.R[k]] = t;
+        }
+        swapCooldown[pair.name] = 4;                     // hysteresis: no re-swap churn
+      }
+    }
+    for (let i = 0; i < lms.length; i++) {               // remember (lightly smoothed) for next frame
+      const p = prevLms[i], l = lms[i];
+      p.x += (l.x - p.x) * 0.6; p.y += (l.y - p.y) * 0.6; p.z += (l.z - p.z) * 0.6;
+    }
+    return lms;
+  }
+
+  const OPPOSITE = {
+    LeftArm: 'RightArm', RightArm: 'LeftArm', LeftForeArm: 'RightForeArm', RightForeArm: 'LeftForeArm',
+    LeftUpLeg: 'RightUpLeg', RightUpLeg: 'LeftUpLeg', LeftLeg: 'RightLeg', RightLeg: 'LeftLeg',
+  };
 
   const va = new THREE.Vector3();
   const vb = new THREE.Vector3();
@@ -166,16 +205,40 @@ export function initPuppet(ctx) {
     const mirror = mirrorEl.checked;
     const chains = chainTable(mirror);
     const kBase = smoothEl.checked ? 0.35 : 1.0;
+    const assist = assistEl.checked;
+
+    // pass 1: world-space target dirs for every VISIBLE chain
+    const dirs = new Map();
     for (const [suffix, , A, B] of chains) {
+      if (!chainVisible(lms, A, B)) continue;
+      lmVec(lms, A, va, mirror);
+      lmVec(lms, B, vb, mirror);
+      const d = vb.clone().sub(va);
+      if (d.lengthSq() > 1e-6) dirs.set(suffix, d);
+    }
+
+    // PROFILE FIX 2: anti-phase synthesis — a walking body's occluded far limb mirrors its
+    // visible opposite half a cycle out. Approximate: opposite dir with horizontal flipped.
+    if (assist) {
+      for (const [suffix] of chains) {
+        if (dirs.has(suffix)) continue;
+        const opp = OPPOSITE[suffix];
+        if (!opp || !dirs.has(opp)) continue;
+        const d = dirs.get(opp).clone();
+        d.x = -d.x; d.z = -d.z;           // flip horizontal swing, keep vertical
+        dirs.set(suffix, d);
+      }
+    }
+
+    // pass 2: apply (top-down order preserved by the chain table)
+    for (const [suffix] of chains) {
       const bone = ctx.findBone(suffix);
       if (!bone) continue;
       const r = rest.get(bone.name);
       if (!r || !r.dRestParent) continue;
-      if (!chainVisible(lms, A, B)) continue;   // occluded limb: hold last pose
-      lmVec(lms, A, va, mirror);
-      lmVec(lms, B, vb, mirror);
-      dTarget.copy(vb).sub(va);
-      if (dTarget.lengthSq() < 1e-6) continue;
+      const d = dirs.get(suffix);
+      if (!d) continue;                    // nothing trustworthy: hold last pose
+      dTarget.copy(d);
       bone.parent.updateWorldMatrix(true, false);
       bone.parent.getWorldQuaternion(pq).invert();
       dTarget.applyQuaternion(pq).normalize();
@@ -198,7 +261,7 @@ export function initPuppet(ctx) {
         res = landmarker.detectForVideo(video, performance.now());
       } catch (e) { return; }
       const lms = res && res.worldLandmarks && res.worldLandmarks[0];
-      if (lms) applyPose(lms);
+      if (lms) applyPose(identityFix(lms));
     },
     enter() { if (video.src || video.srcObject) vidwrap.style.display = 'block'; },
     exit() { video.pause(); vidPlay.textContent = 'PLAY'; stopWebcam(); },
