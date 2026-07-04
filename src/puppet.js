@@ -63,10 +63,28 @@ export function initPuppet(ctx) {
     return landmarker;
   }
 
+  let hipsRest = null;   // { bone, worldQ, rightAxis } for body-yaw tracking
+
   function captureRest() {
     if (rest) return;
     rest = new Map();
     ctx.model.updateMatrixWorld(true);
+    // body facing: the character's rest left->right hip axis (horizontal) + hips rest orientation
+    const hipsBone = ctx.findBone('Hips');
+    const lUp = ctx.findBone('LeftUpLeg');
+    const rUp = ctx.findBone('RightUpLeg');
+    if (hipsBone && lUp && rUp) {
+      const l = lUp.getWorldPosition(new THREE.Vector3());
+      const r = rUp.getWorldPosition(new THREE.Vector3());
+      const axis = l.sub(r); axis.y = 0;
+      if (axis.lengthSq() > 1e-8) {
+        hipsRest = {
+          bone: hipsBone,
+          worldQ: hipsBone.getWorldQuaternion(new THREE.Quaternion()),
+          rightAxis: axis.normalize(),   // rest direction of (charLeftHip - charRightHip), horizontal
+        };
+      }
+    }
     for (const [suffix] of chainTable(false)) collectRest(suffix);
     for (const [suffix] of chainTable(true)) collectRest(suffix);
     function collectRest(suffix) {
@@ -162,9 +180,10 @@ export function initPuppet(ctx) {
   const PAIRS = [
     { name: 'legs', L: [25, 27, 29, 31], R: [26, 28, 30, 32] },
     { name: 'arms', L: [13, 15, 17, 19], R: [14, 16, 18, 20] },
+    { name: 'torso', L: [11, 23], R: [12, 24] },   // a shoulder/hip label-swap would flip facing 180
   ];
   let prevLms = null;
-  let swapCooldown = { legs: 0, arms: 0 };
+  let swapCooldown = { legs: 0, arms: 0, torso: 0 };
   function identityFix(lms) {
     if (!prevLms) { prevLms = lms.map((l) => ({ x: l.x, y: l.y, z: l.z })); return lms; }
     const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -206,6 +225,32 @@ export function initPuppet(ctx) {
     const chains = chainTable(mirror);
     const kBase = smoothEl.checked ? 0.35 : 1.0;
     const assist = assistEl.checked;
+
+    // BODY YAW: rotate the hips so the torso faces where the subject faces. Hip-line
+    // (charLeft-hip minus charRight-hip, landmark choice follows the mirror mapping) vs the
+    // character's rest hip axis, horizontal plane only. Raw z here (no attenuation): facing
+    // NEEDS real depth. Everything above the hips inherits the turn; limbs are applied
+    // parent-relative afterwards so they stay locked to the video's world directions.
+    if (hipsRest) {
+      const li = mirror ? 24 : 23, ri = mirror ? 23 : 24;
+      const visOk = (lms[23].visibility === undefined) ||
+                    (lms[23].visibility >= MIN_VIS && lms[24].visibility >= MIN_VIS);
+      if (visOk) {
+        const sx = mirror ? -1 : 1;
+        va.set(sx * lms[li].x, -lms[li].y, -lms[li].z);
+        vb.set(sx * lms[ri].x, -lms[ri].y, -lms[ri].z);
+        const hipDir = va.sub(vb); hipDir.y = 0;
+        if (hipDir.lengthSq() > 0.002) {
+          hipDir.normalize();
+          const qYaw = new THREE.Quaternion().setFromUnitVectors(hipsRest.rightAxis, hipDir);
+          const worldGoal = qYaw.multiply(hipsRest.worldQ);
+          hipsRest.bone.parent.updateWorldMatrix(true, false);
+          const pInv = hipsRest.bone.parent.getWorldQuaternion(pq).invert();
+          qGoal.copy(pInv).multiply(worldGoal);
+          hipsRest.bone.quaternion.slerp(qGoal, kBase * 0.7);
+        }
+      }
+    }
 
     // pass 1: world-space target dirs for every VISIBLE chain
     const dirs = new Map();
