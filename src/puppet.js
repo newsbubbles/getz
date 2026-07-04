@@ -68,6 +68,7 @@ export function initPuppet(ctx) {
   }
 
   let hipsRest = null;   // { bone, worldQ, rightAxis } for body-yaw tracking
+  let headRest = null;   // { head bone + rest worldQ + rest localQ, neck ditto } for gaze tracking
 
   function captureRest() {
     if (rest) return;
@@ -92,6 +93,18 @@ export function initPuppet(ctx) {
           parentScaleY: pScale.y || 1,
         };
       }
+    }
+    // head/neck rest for gaze tracking
+    const headBone = ctx.findBone('Head');
+    const neckBone = ctx.findBone('Neck');
+    if (headBone && hipsRest) {
+      headRest = {
+        head: headBone,
+        headWorldQ: headBone.getWorldQuaternion(new THREE.Quaternion()),
+        headLocalQ: headBone.quaternion.clone(),
+        neck: neckBone || null,
+        neckWorldQ: neckBone ? neckBone.getWorldQuaternion(new THREE.Quaternion()) : null,
+      };
     }
     for (const [suffix] of chainTable(false)) collectRest(suffix);
     for (const [suffix] of chainTable(true)) collectRest(suffix);
@@ -289,6 +302,7 @@ export function initPuppet(ctx) {
           const MAX_TILT = 0.32;                                    // ~18 deg
           if (tiltAngle > MAX_TILT) qTilt.slerp(new THREE.Quaternion(), 1 - MAX_TILT / tiltAngle);
           delta = qYaw.multiply(qTilt);
+          lastTorsoDelta.copy(delta);              // head clamp is measured against THIS
           const worldGoal = delta.multiply(hipsRest.worldQ);
           hipsRest.bone.parent.updateWorldMatrix(true, false);
           const pInv = hipsRest.bone.parent.getWorldQuaternion(pq).invert();
@@ -340,7 +354,63 @@ export function initPuppet(ctx) {
       bone.quaternion.slerp(qGoal, k);
     }
 
+    applyHead(lms, mirror, kBase);
     groundFeet(kBase);
+  }
+
+  // HEAD GAZE: MediaPipe Pose tracks nose(0) + ears(7 L, 8 R) — enough for a 3D head basis.
+  // Ear line = head right-axis; nose minus ear-midpoint = forward. Neck takes ~30% of the
+  // turn, head the rest; total rotation away from rest is clamped to neck range so tracker
+  // noise can't owl the skull. (Pitch/nod is the weakest axis: it rides on monocular depth.)
+  const MAX_HEAD = 1.05;          // ~60 deg deviation FROM THE TORSO (neck range)
+  const lastTorsoDelta = new THREE.Quaternion();
+  const hv = { r: new THREE.Vector3(), f: new THREE.Vector3(), u: new THREE.Vector3(), m: new THREE.Vector3() };
+  function applyHead(lms, mirror, kBase) {
+    if (!headRest || !hipsRest) return;
+    const vis = (i) => (lms[i].visibility === undefined ? 1 : lms[i].visibility);
+    if (vis(0) < MIN_VIS || vis(7) < MIN_VIS || vis(8) < MIN_VIS) return;   // face not trackable
+    const sx = mirror ? -1 : 1;
+    const li = mirror ? 8 : 7, ri = mirror ? 7 : 8;   // charLeft ear / charRight ear
+    hv.r.set(sx * (lms[li].x - lms[ri].x), -(lms[li].y - lms[ri].y), -(lms[li].z - lms[ri].z));
+    hv.m.set(sx * (lms[7].x + lms[8].x) / 2, -(lms[7].y + lms[8].y) / 2, -(lms[7].z + lms[8].z) / 2);
+    hv.f.set(sx * lms[0].x, -lms[0].y, -lms[0].z).sub(hv.m);   // nose - earMid = forward-ish
+    if (hv.r.lengthSq() < 1e-4 || hv.f.lengthSq() < 1e-4) return;
+    hv.r.normalize();
+    hv.f.addScaledVector(hv.r, -hv.f.dot(hv.r)).normalize();   // forward ⟂ right
+    hv.u.crossVectors(hv.f, hv.r).normalize();                 // (r,u,f) right-handed
+    const targetQ = new THREE.Quaternion().setFromRotationMatrix(
+      new THREE.Matrix4().makeBasis(hv.r, hv.u, hv.f));
+    const rRight = hipsRest.rightAxis;
+    const rUp = new THREE.Vector3(0, 1, 0);
+    const rFwd = new THREE.Vector3().crossVectors(rRight, rUp).normalize();
+    const restQ = new THREE.Quaternion().setFromRotationMatrix(
+      new THREE.Matrix4().makeBasis(rRight, rUp, rFwd));
+    let delta = targetQ.multiply(restQ.invert());              // world rest->target for the head
+
+    // clamp the head RELATIVE TO THE TORSO (else a turned body would cap the head mid-turn):
+    // rel = headDelta * torsoDelta^-1, clamp rel to neck range, recompose
+    const rel = delta.clone().multiply(lastTorsoDelta.clone().invert());
+    if (rel.w < 0) { rel.x *= -1; rel.y *= -1; rel.z *= -1; rel.w *= -1; }
+    const ang = 2 * Math.acos(Math.min(1, rel.w));
+    if (ang > MAX_HEAD) rel.slerp(new THREE.Quaternion(), 1 - MAX_HEAD / ang);
+    delta = rel.multiply(lastTorsoDelta);
+
+    const kHead = kBase * 0.5;
+    // neck first (partial), then head converts its ABSOLUTE goal through the updated parent
+    if (headRest.neck) {
+      const partial = new THREE.Quaternion().slerp(delta, 0.3);
+      const goalW = partial.multiply(headRest.neckWorldQ.clone());
+      headRest.neck.parent.updateWorldMatrix(true, false);
+      const pInv = headRest.neck.parent.getWorldQuaternion(pq).invert();
+      qGoal.copy(pInv).multiply(goalW);
+      headRest.neck.quaternion.slerp(qGoal, kHead);
+      headRest.neck.updateMatrixWorld(true);
+    }
+    const goalW = delta.clone().multiply(headRest.headWorldQ);
+    headRest.head.parent.updateWorldMatrix(true, false);
+    const pInv = headRest.head.parent.getWorldQuaternion(pq).invert();
+    qGoal.copy(pInv).multiply(goalW);
+    headRest.head.quaternion.slerp(qGoal, kHead);
   }
 
   // GROUNDING: the hips are SUPPORTED by the legs — plant the lowest foot on the floor and
