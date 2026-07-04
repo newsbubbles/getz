@@ -9,6 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.19.3",
+    "@mediapipe/tasks-vision": "^0.10.35",
     "three": "^0.182.0"
   },
   "devDependencies": {

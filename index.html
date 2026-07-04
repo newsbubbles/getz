@@ -7,20 +7,28 @@
   <style>
     :root {
       --bg: #0b0d10; --panel: #12161b; --line: #232a32;
-      --amber: #ffb454; --cyan: #4fd6e0; --text: #cfd8e3; --dim: #7a8794;
+      --amber: #ffb454; --cyan: #4fd6e0; --red: #ff5a5a; --text: #cfd8e3; --dim: #7a8794;
     }
     * { box-sizing: border-box; margin: 0; }
     body { background: var(--bg); color: var(--text); font: 13px/1.45 ui-monospace, Consolas, monospace; overflow: hidden; }
     #app { position: fixed; inset: 0; }
     #panel {
-      position: fixed; top: 12px; right: 12px; width: 250px;
+      position: fixed; top: 12px; right: 12px; width: 264px;
       background: color-mix(in srgb, var(--panel) 92%, transparent);
       border: 1px solid var(--line); border-radius: 8px; padding: 12px;
     }
-    #panel h1 { font-size: 14px; color: var(--amber); letter-spacing: 2px; margin-bottom: 2px; }
-    #panel .sub { color: var(--dim); font-size: 11px; margin-bottom: 10px; }
+    #panel h1 { font-size: 14px; color: var(--amber); letter-spacing: 2px; display: inline; }
+    #panel .sub { color: var(--dim); font-size: 11px; margin: 2px 0 10px; }
+    .tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+    .tabs button {
+      flex: 1; background: #171c22; color: var(--dim); border: 1px solid var(--line);
+      border-radius: 5px; padding: 6px 0; cursor: pointer; font: inherit; font-size: 11px; letter-spacing: 1px;
+    }
+    .tabs button.active { border-color: var(--cyan); color: var(--cyan); }
+    .section { display: none; }
+    .section.active { display: block; }
     .clips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-    .clips button {
+    .clips button, .btn {
       background: #171c22; color: var(--text); border: 1px solid var(--line);
       border-radius: 5px; padding: 5px 10px; cursor: pointer; font: inherit;
     }
@@ -29,27 +37,82 @@
     .row label { color: var(--dim); width: 52px; }
     .row input[type=range] { flex: 1; accent-color: var(--cyan); }
     .row .val { width: 38px; text-align: right; color: var(--cyan); }
-    #playpause {
-      width: 100%; padding: 7px 0; margin-top: 2px; background: #171c22; color: var(--amber);
-      border: 1px solid var(--amber); border-radius: 5px; cursor: pointer; font: inherit; letter-spacing: 1px;
-    }
+    .wide { width: 100%; padding: 7px 0; margin: 4px 0; letter-spacing: 1px; }
+    .amberline { border-color: var(--amber) !important; color: var(--amber) !important; }
     .toggle { display: flex; align-items: center; gap: 6px; color: var(--dim); cursor: pointer; user-select: none; }
     .toggle input { accent-color: var(--amber); }
+    select, input[type=file] { width: 100%; background: #171c22; color: var(--text); border: 1px solid var(--line); border-radius: 5px; padding: 5px; font: inherit; }
+    #tape { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
+    #tape .row { margin: 4px 0; }
+    #tape button { flex: 1; padding: 6px 0; }
+    #recBtn.recording { border-color: var(--red); color: var(--red); animation: blink 1s infinite; }
+    @keyframes blink { 50% { opacity: 0.45; } }
+    #tapeInfo { color: var(--dim); font-size: 11px; }
+    #vidwrap { position: fixed; left: 12px; top: 12px; width: 240px; display: none; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #000; }
+    #vidwrap video { width: 100%; display: block; }
+    #vidwrap .bar { display: flex; gap: 4px; padding: 4px; background: var(--panel); }
+    #vidwrap .bar button { flex: 1; background: #171c22; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 3px 0; cursor: pointer; font: inherit; font-size: 11px; }
     #hint { position: fixed; left: 12px; bottom: 10px; color: var(--dim); font-size: 11px; }
+    #status { position: fixed; right: 12px; bottom: 10px; color: var(--dim); font-size: 11px; text-align: right; }
   </style>
 </head>
 <body>
   <div id="app"></div>
+
+  <div id="vidwrap">
+    <video id="srcVideo" muted playsinline loop></video>
+    <div class="bar">
+      <button id="vidPlay">PLAY</button>
+      <button id="vidHide">HIDE</button>
+    </div>
+  </div>
+
   <div id="panel">
     <h1>GETZ</h1>
-    <div class="sub">riggs guard playground — M1: clips</div>
-    <div class="clips" id="clipButtons"></div>
-    <button id="playpause">PAUSE</button>
-    <div class="row"><label>speed</label><input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" /><span class="val" id="speedVal">1.0</span></div>
-    <div class="row"><label>scrub</label><input id="scrub" type="range" min="0" max="1" step="0.001" value="0" /><span class="val" id="scrubVal">0.0</span></div>
-    <div class="row"><label class="toggle"><input id="loop" type="checkbox" checked /> loop</label></div>
+    <div class="sub">riggs guard playground</div>
+    <div class="tabs">
+      <button data-mode="clips" class="active">CLIPS</button>
+      <button data-mode="puppet">PUPPET</button>
+      <button data-mode="ragdoll">RAGDOLL</button>
+    </div>
+
+    <div class="section active" id="sec-clips">
+      <div class="clips" id="clipButtons"></div>
+      <button id="playpause" class="btn wide amberline">PAUSE</button>
+      <div class="row"><label>speed</label><input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" /><span class="val" id="speedVal">1.0</span></div>
+      <div class="row"><label>scrub</label><input id="scrub" type="range" min="0" max="1" step="0.001" value="0" /><span class="val" id="scrubVal">0.0</span></div>
+      <div class="row"><label class="toggle"><input id="loop" type="checkbox" checked /> loop</label></div>
+    </div>
+
+    <div class="section" id="sec-puppet">
+      <div class="row"><label>source</label>
+        <select id="testClips"><option value="">— test clip —</option></select>
+      </div>
+      <div class="row"><input id="videoFile" type="file" accept="video/*" /></div>
+      <button id="webcamBtn" class="btn wide">USE WEBCAM</button>
+      <div class="row"><label class="toggle"><input id="mirror" type="checkbox" checked /> mirror</label>
+        <label class="toggle"><input id="smooth" type="checkbox" checked /> smooth</label></div>
+      <div id="puppetStatus" class="sub">no source</div>
+    </div>
+
+    <div class="section" id="sec-ragdoll">
+      <button id="flopBtn" class="btn wide amberline">FLOP</button>
+      <button id="getupBtn" class="btn wide">GET UP (back to clips)</button>
+      <div class="sub">drag the body with the mouse while flopped</div>
+    </div>
+
+    <div id="tape">
+      <div class="row">
+        <button id="recBtn" class="btn">&#9210; REC</button>
+        <button id="tapePlayBtn" class="btn" disabled>&#9205; PLAY</button>
+        <button id="exportBtn" class="btn" disabled>SAVE</button>
+      </div>
+      <div id="tapeInfo">tape: empty — REC captures any mode</div>
+    </div>
   </div>
+
   <div id="hint">drag: orbit &middot; wheel: zoom &middot; rmb: pan</div>
+  <div id="status"></div>
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

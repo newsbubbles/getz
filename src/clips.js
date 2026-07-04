@@ -1,9 +1,10 @@
-// getz clips module — AnimationMixer UI: select/crossfade, play/pause, loop, speed, scrub.
+// getz clips driver — AnimationMixer: select/crossfade, play/pause, loop, speed, scrub.
 import * as THREE from 'three';
 
 const FADE = 0.3;
 
-export function initClips(mixer, animations) {
+export function initClips(ctx) {
+  const { mixer, animations } = ctx;
   const buttonsEl = document.getElementById('clipButtons');
   const playBtn = document.getElementById('playpause');
   const speedEl = document.getElementById('speed');
@@ -13,9 +14,7 @@ export function initClips(mixer, animations) {
   const loopEl = document.getElementById('loop');
 
   const actions = new Map();
-  for (const clip of animations) {
-    actions.set(clip.name, mixer.clipAction(clip));
-  }
+  for (const clip of animations) actions.set(clip.name, mixer.clipAction(clip));
 
   let active = null;
   let scrubbing = false;
@@ -27,15 +26,14 @@ export function initClips(mixer, animations) {
 
   function select(name) {
     const next = actions.get(name);
-    if (!next || next === active) return;
+    if (!next) return;
+    if (ctx.mode !== 'clips') ctx.setMode('clips');
+    if (next === active) return;
     applyLoop(next);
     next.reset();
     next.paused = false;
-    if (active) {
-      active.crossFadeTo(next.play(), FADE, false);
-    } else {
-      next.play();
-    }
+    if (active) active.crossFadeTo(next.play(), FADE, false);
+    else next.play();
     active = next;
     playBtn.textContent = 'PAUSE';
     scrubEl.max = next.getClip().duration.toFixed(3);
@@ -55,12 +53,10 @@ export function initClips(mixer, animations) {
     active.paused = !active.paused;
     playBtn.textContent = active.paused ? 'PLAY' : 'PAUSE';
   };
-
   speedEl.oninput = () => {
     mixer.timeScale = parseFloat(speedEl.value);
     speedVal.textContent = parseFloat(speedEl.value).toFixed(2);
   };
-
   scrubEl.addEventListener('pointerdown', () => { scrubbing = true; });
   scrubEl.addEventListener('pointerup', () => { scrubbing = false; });
   scrubEl.oninput = () => {
@@ -68,23 +64,27 @@ export function initClips(mixer, animations) {
     active.paused = true;
     playBtn.textContent = 'PLAY';
     active.time = parseFloat(scrubEl.value);
-    mixer.update(0); // refresh the pose while paused
+    mixer.update(0);
     scrubVal.textContent = active.time.toFixed(1);
   };
-
   loopEl.onchange = () => { if (active) applyLoop(active); };
 
-  // reflect playback position on the scrub bar
-  function tick() {
-    if (active && !scrubbing && !active.paused) {
+  function uiTick() {
+    if (active && !scrubbing && !active.paused && ctx.mode === 'clips') {
       scrubEl.value = (active.time % active.getClip().duration).toFixed(3);
       scrubVal.textContent = parseFloat(scrubEl.value).toFixed(1);
     }
-    requestAnimationFrame(tick);
+    requestAnimationFrame(uiTick);
   }
-  tick();
+  uiTick();
 
-  // default clip
   if (actions.has('walk')) select('walk');
   else if (animations.length) select(animations[0].name);
+
+  return {
+    update(dt) { mixer.update(dt); },
+    enter() { if (active) { /* resume whatever was selected */ } },
+    exit() { /* bones keep their last pose; other drivers take over */ },
+    restart() { if (active) { active.reset(); active.paused = false; playBtn.textContent = 'PAUSE'; } },
+  };
 }

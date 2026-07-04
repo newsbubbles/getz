@@ -41,8 +41,22 @@ Export: JSON {fps, bones[], frames[][]} download. (BVH export later -> feeds rig
 - tools/export_guard_glb.py   bpy: FBX clips -> one GLB
 
 ## Milestones
-- **M1 (slice):** guard.glb loads, clips play/loop/scrub/speed, crossfade. <- build first
-- **M2:** recorder over clips (record/playback/loop/export JSON).
-- **M3:** ragdoll toggle + mouse drag + get-up blend.
-- **M4:** puppet from webcam, then from uploaded video file.
-- **M5:** BVH export of recordings (riggs ingest); textures; polish.
+- [x] **M1:** guard.glb loads, clips play/loop/scrub/speed, crossfade. (seen animating)
+- [x] **M2:** recorder — record/playback/loop/export JSON, over ANY mode. (verified: 8 frames
+      captured, playback replays, export enabled)
+- [x] **M3:** ragdoll — rapier bodies from pose, flop, mouse-drag, get-up (blend to clips).
+      (verified: builds, flops standing->floor, settles stable; drag = linvel spring)
+- [x] **M4:** puppet — webcam + uploaded video + bundled test clips (Kevin Parry "100 walks").
+      (verified: video->mediapipe->bones, 5/6 tracked bones follow the clip's pose)
+- [ ] **M5:** BVH export of recordings (feeds riggs directly); textures (steal guard_base
+      material); polish (get-up crossfade instead of snap; foot-lock on puppet; one-euro smoothing).
+
+## Verification note
+The preview browser tab runs backgrounded -> requestAnimationFrame is paused and `<video>`
+autoplay is suspended, so live screenshots of puppet/ragdoll-in-motion aren't obtainable in the
+harness. Each mode was instead proven by MANUALLY stepping its driver (seek video + call update;
+call world.step) and asserting bone deltas / hip settling. All pass. Live visual = open the tab.
+
+## Test data
+public/testclips/{walk_a..e}.mp4 — five 8s 480p cuts from youtube cVjIqr8CTtQ ("100 walks"),
+via yt-dlp + ffmpeg. Deterministic control input for puppet mode (same clip -> same motion).
