@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>getz</title>
+  <style>
+    :root {
+      --bg: #0b0d10; --panel: #12161b; --line: #232a32;
+      --amber: #ffb454; --cyan: #4fd6e0; --text: #cfd8e3; --dim: #7a8794;
+    }
+    * { box-sizing: border-box; margin: 0; }
+    body { background: var(--bg); color: var(--text); font: 13px/1.45 ui-monospace, Consolas, monospace; overflow: hidden; }
+    #app { position: fixed; inset: 0; }
+    #panel {
+      position: fixed; top: 12px; right: 12px; width: 250px;
+      background: color-mix(in srgb, var(--panel) 92%, transparent);
+      border: 1px solid var(--line); border-radius: 8px; padding: 12px;
+    }
+    #panel h1 { font-size: 14px; color: var(--amber); letter-spacing: 2px; margin-bottom: 2px; }
+    #panel .sub { color: var(--dim); font-size: 11px; margin-bottom: 10px; }
+    .clips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .clips button {
+      background: #171c22; color: var(--text); border: 1px solid var(--line);
+      border-radius: 5px; padding: 5px 10px; cursor: pointer; font: inherit;
+    }
+    .clips button.active { border-color: var(--amber); color: var(--amber); }
+    .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+    .row label { color: var(--dim); width: 52px; }
+    .row input[type=range] { flex: 1; accent-color: var(--cyan); }
+    .row .val { width: 38px; text-align: right; color: var(--cyan); }
+    #playpause {
+      width: 100%; padding: 7px 0; margin-top: 2px; background: #171c22; color: var(--amber);
+      border: 1px solid var(--amber); border-radius: 5px; cursor: pointer; font: inherit; letter-spacing: 1px;
+    }
+    .toggle { display: flex; align-items: center; gap: 6px; color: var(--dim); cursor: pointer; user-select: none; }
+    .toggle input { accent-color: var(--amber); }
+    #hint { position: fixed; left: 12px; bottom: 10px; color: var(--dim); font-size: 11px; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="panel">
+    <h1>GETZ</h1>
+    <div class="sub">riggs guard playground — M1: clips</div>
+    <div class="clips" id="clipButtons"></div>
+    <button id="playpause">PAUSE</button>
+    <div class="row"><label>speed</label><input id="speed" type="range" min="0.1" max="2" step="0.05" value="1" /><span class="val" id="speedVal">1.0</span></div>
+    <div class="row"><label>scrub</label><input id="scrub" type="range" min="0" max="1" step="0.001" value="0" /><span class="val" id="scrubVal">0.0</span></div>
+    <div class="row"><label class="toggle"><input id="loop" type="checkbox" checked /> loop</label></div>
+  </div>
+  <div id="hint">drag: orbit &middot; wheel: zoom &middot; rmb: pan</div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
