@@ -8,7 +8,7 @@ import { SEGMENTS, LINKS } from './ragdoll.js';
 
 const STEP = 1 / 60;
 const KP = 14;        // orientation-chase strength (torque impulse per rad)
-const KD = 1.1;       // angular damping toward target
+const KD = 1.6;       // angular damping toward target
 const MAX_T = 2.2;    // torque impulse clamp — a safety leash, not a style choice
 
 export function initPhysPuppet(ctx) {
@@ -30,7 +30,13 @@ export function initPhysPuppet(ctx) {
     }
     world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
     world.numSolverIterations = 8;
-    world.createCollider(RAPIER.ColliderDesc.cuboid(20, 1, 20).setTranslation(0, -1, 0));
+    // groups: ground = membership 0x0001 (collides with all); body parts = membership 0x0002,
+    // filter 0x0001 -> parts collide with the GROUND ONLY. Adjacent capsules overlap at every
+    // joint by construction; letting them collide was the constant contact-fight = the jitter.
+    world.createCollider(
+      RAPIER.ColliderDesc.cuboid(20, 1, 20).setTranslation(0, -1, 0)
+        .setCollisionGroups(0x0001ffff)
+    );
 
     ctx.model.updateMatrixWorld(true);
     parts = new Map();
@@ -56,7 +62,8 @@ export function initPhysPuppet(ctx) {
         .setCcdEnabled(true);
       const body = world.createRigidBody(desc);
       world.createCollider(
-        RAPIER.ColliderDesc.capsule(half, radius).setDensity(1100).setFriction(0.9).setRestitution(0),
+        RAPIER.ColliderDesc.capsule(half, radius).setDensity(1100).setFriction(0.9).setRestitution(0)
+          .setCollisionGroups(0x00020001),   // parts hit the ground, never each other
         body
       );
       const boneWQ = bone.getWorldQuaternion(new THREE.Quaternion());

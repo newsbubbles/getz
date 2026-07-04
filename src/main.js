@@ -112,6 +112,14 @@ loader.load('/guard.glb', (gltf) => {
   ctx.mixer = new THREE.AnimationMixer(model);
   ctx.animations = gltf.animations;
 
+  // bind-pose snapshot -> ctx.resetPose(): drivers call it when switching sources/modes so
+  // nobody inherits whatever contortion the previous driver left on the skeleton
+  const bind = ctx.bones.map((b) => ({ b, p: b.position.clone(), q: b.quaternion.clone(), s: b.scale.clone() }));
+  ctx.resetPose = () => {
+    for (const { b, p, q, s } of bind) { b.position.copy(p); b.quaternion.copy(q); b.scale.copy(s); }
+    model.updateMatrixWorld(true);
+  };
+
   ctx.drivers.clips = initClips(ctx);
   ctx.drivers.tape = initRecorder(ctx);
   ctx.drivers.puppet = initPuppet(ctx);

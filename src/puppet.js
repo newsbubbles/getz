@@ -88,7 +88,7 @@ export function initPuppet(ctx) {
           bone: hipsBone,
           worldQ: hipsBone.getWorldQuaternion(new THREE.Quaternion()),
           rightAxis: axis.normalize(),   // rest direction of (charLeftHip - charRightHip), horizontal
-          restPosY: hipsBone.position.y,
+          restPos: hipsBone.position.clone(),
           parentScaleY: pScale.y || 1,
         };
       }
@@ -116,9 +116,20 @@ export function initPuppet(ctx) {
     }
   }
 
+  function resetTracking() {
+    ctx.resetPose();          // restore bind pose FIRST...
+    captureRest();            // ...so rest data (once-latched) is captured from bind, not mid-walk
+    groundOffset = 0;
+    prevLms = null;
+    swapCooldown = { legs: 0, arms: 0, torso: 0 };
+    lastVideoTime = -1;
+    if (phys.active) phys.setEnabled(true);   // rebuild bodies from the clean pose
+  }
+
   async function useVideoSource(src, label) {
     stopWebcam();
     await ensureLandmarker();
+    resetTracking();
     video.srcObject = null;
     video.src = src;
     video.loop = true;
@@ -142,6 +153,7 @@ export function initPuppet(ctx) {
       setStatus('webcam denied: ' + e.name);
       return;
     }
+    resetTracking();
     video.src = '';
     video.srcObject = stream;
     await video.play().catch(() => {});
@@ -255,14 +267,16 @@ export function initPuppet(ctx) {
         );
         if (right.lengthSq() > 0.002 && up.lengthSq() > 0.002) {
           right.normalize(); up.normalize();
-          const fwd = new THREE.Vector3().crossVectors(up, right).normalize();
-          up.crossVectors(right, fwd).normalize();                 // re-orthogonalize
+          // RIGHT-handed basis: fwd = right x up (up x right gives det=-1 -> a REFLECTION,
+          // and quaternion-from-reflection is garbage — that bug froze the torso facing)
+          const fwd = new THREE.Vector3().crossVectors(right, up).normalize();
+          up.crossVectors(fwd, right).normalize();                 // re-orthogonalize
           const basis = new THREE.Matrix4().makeBasis(right, up, fwd);
           const targetQ = new THREE.Quaternion().setFromRotationMatrix(basis);
-          // rest basis: rightAxis, +Y, and their cross
+          // rest basis, same handedness scheme
           const rRight = hipsRest.rightAxis;
           const rUp = new THREE.Vector3(0, 1, 0);
-          const rFwd = new THREE.Vector3().crossVectors(rUp, rRight).normalize();
+          const rFwd = new THREE.Vector3().crossVectors(rRight, rUp).normalize();
           const restBasisQ = new THREE.Quaternion().setFromRotationMatrix(
             new THREE.Matrix4().makeBasis(rRight, rUp, rFwd));
           let delta = targetQ.multiply(restBasisQ.invert());       // world delta rest->target
@@ -330,9 +344,13 @@ export function initPuppet(ctx) {
   }
 
   // GROUNDING: the hips are SUPPORTED by the legs — plant the lowest foot on the floor and
-  // let the pelvis ride up/down. Turns floaty pose-matching into weight (hip bob for free).
+  // let the pelvis ride up/down. The offset is a WORLD-vertical delta converted into the
+  // hips' parent space (the FBX armature is rotated 90deg + scaled 0.01: bone-local Y is NOT
+  // world up — writing .y directly dragged the model across the floor).
   let groundOffset = 0;
   const footProbe = new THREE.Vector3();
+  const worldDelta = new THREE.Vector3();
+  const pQuatInv = new THREE.Quaternion();
   function groundFeet(kBase) {
     if (!hipsRest) return;
     ctx.model.updateMatrixWorld(true);
@@ -348,7 +366,11 @@ export function initPuppet(ctx) {
     const want = groundOffset + (0.015 - minY);
     const clamped = Math.max(-0.6, Math.min(0.6, want));
     groundOffset += (clamped - groundOffset) * Math.min(1, kBase * 1.6);
-    hipsRest.bone.position.y = hipsRest.restPosY + groundOffset / (hipsRest.parentScaleY || 1);
+    // world (0, offset, 0) -> hips parent-local
+    hipsRest.bone.parent.getWorldQuaternion(pQuatInv).invert();
+    worldDelta.set(0, groundOffset, 0).applyQuaternion(pQuatInv)
+      .divideScalar(hipsRest.parentScaleY || 1);
+    hipsRest.bone.position.copy(hipsRest.restPos).add(worldDelta);
   }
 
   return {
