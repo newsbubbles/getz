@@ -48,8 +48,11 @@ Export: JSON {fps, bones[], frames[][]} download. (BVH export later -> feeds rig
       (verified: builds, flops standing->floor, settles stable; drag = linvel spring)
 - [x] **M4:** puppet — webcam + uploaded video + bundled test clips (Kevin Parry "100 walks").
       (verified: video->mediapipe->bones, 5/6 tracked bones follow the clip's pose)
-- [ ] **M5:** BVH export of recordings (feeds riggs directly); textures (steal guard_base
-      material); polish (get-up crossfade instead of snap; foot-lock on puppet; one-euro smoothing).
+- [x] **M5 (the bridge):** tape -> FBX+BVH -> UE AnimSequence. `tools/tape_to_anim.py`
+      (bpy replay onto guard.glb's rig, 30fps resample, proven export settings, self-verifying)
+      + `tools/make_test_tape.py` (synthetic tape = no-browser regression test) + parameterized
+      datastorm importer. See notes/03-bridge.md. Remaining polish: textures, get-up crossfade,
+      foot-lock during capture, loop-authoring for cycles.
 
 ## Verification note
 The preview browser tab runs backgrounded -> requestAnimationFrame is paused and `<video>`
