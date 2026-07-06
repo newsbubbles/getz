@@ -42,7 +42,7 @@ export function initPuppet(ctx) {
   const hands = initHands(ctx);
   const statusEl = document.getElementById('puppetStatus');
 
-  for (const name of ['walk_a', 'walk_b', 'walk_c', 'walk_d', 'walk_e']) {
+  for (const name of ['walk_a', 'walk_b', 'walk_c', 'walk_d', 'walk_e', 'walk_a_hd', 'walk_d_hd']) {
     const o = document.createElement('option');
     o.value = `/testclips/${name}.mp4`;
     o.textContent = name;
