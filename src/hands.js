@@ -64,8 +64,21 @@ export function initHands(ctx) {
       const lat = idx1.getWorldPosition(new THREE.Vector3())
         .sub(pky1.getWorldPosition(new THREE.Vector3())).normalize();
       const basisQ = basisFrom(fwd, lat);
+      // palm side + flexion sign, derived from the rig's own bind geometry:
+      // u = fwd x lat points to the BACK of a left hand and the PALM of a right hand
+      // (physical handedness — the index->pinky axis flips between hands).
+      const u = new THREE.Vector3().crossVectors(fwd, lat).normalize();
+      const palmDir = u.clone().multiplyScalar(S === 'Left' ? -1 : 1);
+      // curl velocity at rest = lat x fwd; flexSign makes "toward palm" positive
+      const curlVel = new THREE.Vector3().crossVectors(lat, fwd);
+      const flexSign = Math.sign(curlVel.dot(palmDir)) || 1;
+      const handWorldQ = hand.getWorldQuaternion(new THREE.Quaternion());
       const entry = {
-        hand, handWorldQ: hand.getWorldQuaternion(new THREE.Quaternion()), handBasisQ: basisQ,
+        hand, handWorldQ, handBasisQ: basisQ,
+        handRestLocalQ: hand.quaternion.clone(),
+        // wrist twist axis = finger-forward, expressed in the hand's rest-local frame
+        wristTwistAxis: fwd.clone().applyQuaternion(handWorldQ.clone().invert()).normalize(),
+        latWorld: lat.clone(), flexSign,
         fingers: [],
       };
       for (const [base] of FINGERS) {
@@ -74,6 +87,9 @@ export function initHands(ctx) {
           if (!b) continue;
           const child = ctx.findBone(`${S}${base}${seg + 1}`);
           const rec = { bone: b, restLocalQ: b.quaternion.clone(), seg };
+          // flexion axis = the hand's lateral axis, in THIS bone's rest-local frame
+          const bwq = b.getWorldQuaternion(new THREE.Quaternion()).invert();
+          rec.flexAxis = entry.latWorld.clone().applyQuaternion(bwq).normalize();
           if (child) {
             const bw = b.getWorldPosition(new THREE.Vector3());
             const cw = child.getWorldPosition(new THREE.Vector3());
@@ -85,6 +101,51 @@ export function initHands(ctx) {
       }
       rest[S] = entry;
     }
+  }
+
+  // ---- anatomical constraints (swing-twist) --------------------------------------------
+  // Split a local delta (vs rest) into twist about an axis + residual swing, clamp both.
+  // Fingers: twist axis = the hand's lateral axis => twist IS flexion (one-way hinge);
+  // wrist: twist axis = finger-forward => twist is pronation-ish. Cost: a few quat ops.
+  const _tw = new THREE.Quaternion();
+  const _sw = new THREE.Quaternion();
+  function clampSwingTwist(delta, axis, twistMin, twistMax, swingMax) {
+    // twist = component of delta about axis
+    const d = delta.x * axis.x + delta.y * axis.y + delta.z * axis.z;
+    _tw.set(axis.x * d, axis.y * d, axis.z * d, delta.w).normalize();
+    if (_tw.w < 0) { _tw.x *= -1; _tw.y *= -1; _tw.z *= -1; _tw.w *= -1; }
+    _sw.copy(delta).multiply(_tw.clone().invert());          // swing = delta * twist^-1
+    // clamp twist (signed about axis)
+    let tA = 2 * Math.atan2(Math.sqrt(_tw.x * _tw.x + _tw.y * _tw.y + _tw.z * _tw.z), _tw.w);
+    if (d < 0) tA = -tA;
+    const tC = Math.max(twistMin, Math.min(twistMax, tA));
+    _tw.setFromAxisAngle(axis, tC);
+    // clamp swing magnitude
+    if (_sw.w < 0) { _sw.x *= -1; _sw.y *= -1; _sw.z *= -1; _sw.w *= -1; }
+    const sA = 2 * Math.acos(Math.min(1, _sw.w));
+    if (sA > swingMax) _sw.slerp(new THREE.Quaternion(), 1 - swingMax / sA);
+    return _sw.clone().multiply(_tw);                        // recompose
+  }
+
+  // clamp a LOCAL goal quaternion against a bone's rest, in the rest frame
+  const _delta = new THREE.Quaternion();
+  function constrainGoal(qGoalLocal, restLocalQ, axis, tMin, tMax, swingMax) {
+    _delta.copy(restLocalQ).invert().multiply(qGoalLocal);
+    const clamped = clampSwingTwist(_delta, axis, tMin, tMax, swingMax);
+    return qGoalLocal.copy(restLocalQ).multiply(clamped);
+  }
+
+  // per-phalanx flexion range (palmward-positive) + lateral swing allowance
+  const FLEX = {
+    1: { min: -0.17, max: 1.75, swing: 0.35 },   // knuckle: some abduction
+    2: { min: -0.09, max: 1.85, swing: 0.15 },
+    3: { min: -0.09, max: 1.85, swing: 0.15 },
+  };
+  function fingerLimits(seg, flexSign) {
+    const f = FLEX[seg] || FLEX[2];
+    return flexSign >= 0
+      ? { tMin: f.min, tMax: f.max, swing: f.swing }
+      : { tMin: -f.max, tMax: -f.min, swing: f.swing };
   }
 
   function basisFrom(fwd, lat) {
@@ -135,6 +196,8 @@ export function initHands(ctx) {
       r.hand.parent.updateWorldMatrix(true, false);
       const pInv = r.hand.parent.getWorldQuaternion(pq).invert();
       qGoal.copy(pInv).multiply(goalW);
+      // WRIST CONSTRAINT: no 360s — swing <=~75deg, pronation twist <=~30deg
+      constrainGoal(qGoal, r.handRestLocalQ, r.wristTwistAxis, -0.5, 0.5, 1.3);
       r.hand.quaternion.slerp(qGoal, kBase * 0.6);
       r.hand.updateMatrixWorld(true);
     }
@@ -155,12 +218,17 @@ export function initHands(ctx) {
           va.applyQuaternion(pq).normalize();
           const align = new THREE.Quaternion().setFromUnitVectors(f.dRestParent, va);
           qGoal.copy(align).multiply(f.restLocalQ);
+          // FINGER CONSTRAINT: one-way hinge (flex palmward, barely back, no sideways/twist)
+          const lim = fingerLimits(f.seg, r.flexSign);
+          constrainGoal(qGoal, f.restLocalQ, f.flexAxis, lim.tMin, lim.tMax, lim.swing);
           f.bone.quaternion.slerp(qGoal, kBase * 0.55);
           if (f.seg === 2) applied2[base] = { q: f.bone.quaternion.clone(), rest: f.restLocalQ };
         } else if (f.seg === 3) {
           const p = applied2[base];
           if (p) {
             qGoal.copy(f.restLocalQ).multiply(p.rest.clone().invert()).multiply(p.q);
+            const lim = fingerLimits(3, r.flexSign);
+            constrainGoal(qGoal, f.restLocalQ, f.flexAxis, lim.tMin, lim.tMax, lim.swing);
             f.bone.quaternion.slerp(qGoal, kBase * 0.55);
           }
         }
