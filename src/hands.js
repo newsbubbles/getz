@@ -1,0 +1,197 @@
+// getz hands — finger solving from video. MediaPipe HandLandmarker (21 pts, local model) run on
+// WRIST-GUIDED CROPS: full-body footage leaves hands a few dozen pixels tall, so we crop around
+// each wrist (position known from the pose tracker) and detect per-crop. World landmarks are
+// wrist-relative meters = crop-invariant, so directions retarget exactly like the limbs.
+// Fallback ladder: full solve -> palm orientation from pose's crude hand points -> relaxed decay.
+import * as THREE from 'three';
+
+const HAND_EVERY = 2;      // run hand detection every Nth video frame (2 crops each time)
+const CROP_PX = 224;       // detector input canvas
+const DECAY = 0.06;        // no detection: slerp fingers toward rest (relaxed, not frozen claw)
+
+// mediapipe hand landmark indices
+const WRIST = 0;
+// finger chains: [boneSuffixBase, lmA, lmB] per phalanx 1/2 (phalanx 3 copies 2's curl delta)
+const FINGERS = [
+  ['HandThumb', [1, 2], [2, 3]],
+  ['HandIndex', [5, 6], [6, 7]],
+  ['HandMiddle', [9, 10], [10, 11]],
+  ['HandRing', [13, 14], [14, 15]],
+  ['HandPinky', [17, 18], [18, 19]],
+];
+
+export function initHands(ctx) {
+  let landmarker = null;
+  let rest = null;               // per-side rest data
+  let frameCount = 0;
+  const canvases = { L: mkCanvas(), R: mkCanvas() };
+  const last = { L: null, R: null };   // last hand worldLandmarks per side
+
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  const vc = new THREE.Vector3();
+  const pq = new THREE.Quaternion();
+  const qGoal = new THREE.Quaternion();
+
+  function mkCanvas() {
+    const c = document.createElement('canvas');
+    c.width = CROP_PX; c.height = CROP_PX;
+    return c;
+  }
+
+  async function ensure(vision, files) {
+    if (landmarker) return;
+    landmarker = await vision.HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: '/models/hand_landmarker.task', delegate: 'GPU' },
+      runningMode: 'IMAGE',
+      numHands: 1,
+    });
+  }
+
+  // rest capture — MUST run while the skeleton is in bind pose (puppet.resetTracking guarantees it)
+  function captureRest() {
+    if (rest) return;
+    rest = {};
+    ctx.model.updateMatrixWorld(true);
+    for (const S of ['Left', 'Right']) {
+      const hand = ctx.findBone(S + 'Hand');
+      const mid1 = ctx.findBone(S + 'HandMiddle1');
+      const idx1 = ctx.findBone(S + 'HandIndex1');
+      const pky1 = ctx.findBone(S + 'HandPinky1');
+      if (!hand || !mid1 || !idx1 || !pky1) continue;
+      const hw = hand.getWorldPosition(new THREE.Vector3());
+      const fwd = mid1.getWorldPosition(new THREE.Vector3()).sub(hw).normalize();
+      const lat = idx1.getWorldPosition(new THREE.Vector3())
+        .sub(pky1.getWorldPosition(new THREE.Vector3())).normalize();
+      const basisQ = basisFrom(fwd, lat);
+      const entry = {
+        hand, handWorldQ: hand.getWorldQuaternion(new THREE.Quaternion()), handBasisQ: basisQ,
+        fingers: [],
+      };
+      for (const [base] of FINGERS) {
+        for (let seg = 1; seg <= 3; seg++) {
+          const b = ctx.findBone(`${S}${base}${seg}`);
+          if (!b) continue;
+          const child = ctx.findBone(`${S}${base}${seg + 1}`);
+          const rec = { bone: b, restLocalQ: b.quaternion.clone(), seg };
+          if (child) {
+            const bw = b.getWorldPosition(new THREE.Vector3());
+            const cw = child.getWorldPosition(new THREE.Vector3());
+            const pquat = b.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
+            rec.dRestParent = cw.sub(bw).applyQuaternion(pquat).normalize();
+          }
+          entry.fingers.push(rec);
+        }
+      }
+      rest[S] = entry;
+    }
+  }
+
+  function basisFrom(fwd, lat) {
+    // right-handed basis from forward + lateral hint (det=+1, hard-won lesson)
+    const f = fwd.clone().normalize();
+    const l = lat.clone().addScaledVector(f, -lat.dot(f)).normalize();
+    const u = new THREE.Vector3().crossVectors(f, l).normalize();
+    return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(l, u, f));
+  }
+
+  function mapVec(lm, sx, out) {
+    return out.set(sx * lm.x, -lm.y, -lm.z);
+  }
+
+  // crop around a normalized image point, run the detector, return worldLandmarks or null
+  function detectAt(video, nx, ny, sizePx, side) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return null;
+    const s = Math.max(72, Math.min(sizePx, 360));
+    const x = Math.max(0, Math.min(vw - s, nx * vw - s / 2));
+    const y = Math.max(0, Math.min(vh - s, ny * vh - s / 2));
+    const cv = canvases[side];
+    cv.getContext('2d').drawImage(video, x, y, s, s, 0, 0, CROP_PX, CROP_PX);
+    try {
+      const res = landmarker.detect(cv);
+      return (res && res.worldLandmarks && res.worldLandmarks[0]) || null;
+    } catch (e) { return null; }
+  }
+
+  // drive one side's hand + fingers from 21 world landmarks (or decay if lms == null)
+  function applySide(S, lms, sx, kBase) {
+    const r = rest && rest[S];
+    if (!r) return;
+    if (!lms) {
+      // relaxed decay toward rest
+      for (const f of r.fingers) f.bone.quaternion.slerp(f.restLocalQ, DECAY);
+      return;
+    }
+    // hand orientation: palm basis from wrist->middleMCP + (indexMCP - pinkyMCP)
+    mapVec(lms[WRIST], sx, vc);
+    mapVec(lms[9], sx, va).sub(vc);          // forward: wrist -> middle MCP
+    mapVec(lms[17], sx, vc);
+    mapVec(lms[5], sx, vb).sub(vc);          // lateral: index MCP - pinky MCP
+    if (va.lengthSq() > 1e-8 && vb.lengthSq() > 1e-8) {
+      const targetBasis = basisFrom(va, vb);
+      const delta = targetBasis.multiply(r.handBasisQ.clone().invert());
+      const goalW = delta.multiply(r.handWorldQ.clone());
+      r.hand.parent.updateWorldMatrix(true, false);
+      const pInv = r.hand.parent.getWorldQuaternion(pq).invert();
+      qGoal.copy(pInv).multiply(goalW);
+      r.hand.quaternion.slerp(qGoal, kBase * 0.6);
+      r.hand.updateMatrixWorld(true);
+    }
+    // fingers: phalanx 1/2 via direction align (parent space), phalanx 3 continues 2's curl:
+    // applied3 = rest3 * (rest2^-1 * applied2)  — the tip follows the middle joint's bend
+    const applied2 = {};
+    for (const [base, segA, segB] of FINGERS) {
+      const segs = { 1: segA, 2: segB };
+      for (const f of r.fingers) {
+        if (!f.bone.name.includes(base)) continue;
+        if (f.seg <= 2 && f.dRestParent && segs[f.seg]) {
+          const [ia, ib] = segs[f.seg];
+          mapVec(lms[ia], sx, vb);
+          mapVec(lms[ib], sx, va).sub(vb);
+          if (va.lengthSq() < 1e-9) continue;
+          f.bone.parent.updateWorldMatrix(true, false);
+          f.bone.parent.getWorldQuaternion(pq).invert();
+          va.applyQuaternion(pq).normalize();
+          const align = new THREE.Quaternion().setFromUnitVectors(f.dRestParent, va);
+          qGoal.copy(align).multiply(f.restLocalQ);
+          f.bone.quaternion.slerp(qGoal, kBase * 0.55);
+          if (f.seg === 2) applied2[base] = { q: f.bone.quaternion.clone(), rest: f.restLocalQ };
+        } else if (f.seg === 3) {
+          const p = applied2[base];
+          if (p) {
+            qGoal.copy(f.restLocalQ).multiply(p.rest.clone().invert()).multiply(p.q);
+            f.bone.quaternion.slerp(qGoal, kBase * 0.55);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ensure,
+    captureRest,
+    reset() { last.L = null; last.R = null; frameCount = 0; },
+    // called each new video frame AFTER limbs are applied. poseRes = pose landmarker result.
+    track(video, poseRes, mirror, kBase) {
+      if (!landmarker || !rest) return;
+      const img = poseRes && poseRes.landmarks && poseRes.landmarks[0];   // normalized image pts
+      if (!img) { applySide('Left', null, 0, kBase); applySide('Right', null, 0, kBase); return; }
+      const sx = mirror ? -1 : 1;
+      frameCount++;
+      if (frameCount % HAND_EVERY === 0) {
+        const vw = video.videoWidth || 640;
+        // subject-left wrist 15 (index knuckle 19), subject-right wrist 16 (knuckle 20)
+        const sizeL = Math.hypot((img[19].x - img[15].x) * vw, (img[19].y - img[15].y) * vw) * 4.5;
+        const sizeR = Math.hypot((img[20].x - img[16].x) * vw, (img[20].y - img[16].y) * vw) * 4.5;
+        const subjL = (img[15].visibility ?? 1) >= 0.5 ? detectAt(video, img[15].x, img[15].y, sizeL, 'L') : null;
+        const subjR = (img[16].visibility ?? 1) >= 0.5 ? detectAt(video, img[16].x, img[16].y, sizeR, 'R') : null;
+        // mirror maps subject-left onto character-Right (same convention as the limb chains)
+        last.L = mirror ? subjR : subjL;
+        last.R = mirror ? subjL : subjR;
+      }
+      applySide('Left', last.L, sx, kBase);
+      applySide('Right', last.R, sx, kBase);
+    },
+  };
+}

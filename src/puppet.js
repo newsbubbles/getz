@@ -3,6 +3,7 @@
 // VTuber-grade on purpose: per-limb direction retarget, no fingers, hips stay planted.
 import * as THREE from 'three';
 import { initPhysPuppet } from './physpuppet.js';
+import { initHands } from './hands.js';
 
 // chains: [boneSuffix, childSuffix, lmA, lmB] — lm indices are SUBJECT-side (MediaPipe):
 // 11/12 L/R shoulder, 13/14 L/R elbow, 15/16 L/R wrist, 23/24 L/R hip, 25/26 knee, 27/28 ankle.
@@ -37,6 +38,8 @@ export function initPuppet(ctx) {
   const physEl = document.getElementById('physical');
   const phys = initPhysPuppet(ctx);
   physEl.onchange = () => { phys.setEnabled(physEl.checked && ctx.mode === 'puppet'); };
+  const handsEl = document.getElementById('hands');
+  const hands = initHands(ctx);
   const statusEl = document.getElementById('puppetStatus');
 
   for (const name of ['walk_a', 'walk_b', 'walk_c', 'walk_d', 'walk_e']) {
@@ -63,6 +66,11 @@ export function initPuppet(ctx) {
       runningMode: 'VIDEO',
       numPoses: 1,
     });
+    try {
+      await hands.ensure(vision, files);   // 21-pt hand model, same local fileset
+    } catch (e) {
+      console.warn('hand landmarker unavailable:', e);
+    }
     setStatus('pose model ready');
     return landmarker;
   }
@@ -132,6 +140,8 @@ export function initPuppet(ctx) {
   function resetTracking() {
     ctx.resetPose();          // restore bind pose FIRST...
     captureRest();            // ...so rest data (once-latched) is captured from bind, not mid-walk
+    hands.captureRest();      // hand/finger rest data, same bind-pose guarantee
+    hands.reset();
     groundOffset = 0;
     prevLms = null;
     swapCooldown = { legs: 0, arms: 0, torso: 0 };
@@ -460,6 +470,9 @@ export function initPuppet(ctx) {
       } catch (e) { return; }
       const lms = res && res.worldLandmarks && res.worldLandmarks[0];
       if (lms) applyPose(identityFix(lms));
+      if (lms && handsEl.checked) {
+        hands.track(video, res, mirrorEl.checked, smoothEl.checked ? 0.35 : 1.0);
+      }
       if (phys.active) phys.track(Math.max(dtGlobal, 1 / 120));
     },
     enter() {
