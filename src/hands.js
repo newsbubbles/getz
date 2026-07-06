@@ -21,11 +21,16 @@ const FINGERS = [
 ];
 
 export function initHands(ctx) {
-  let landmarker = null;
+  // one VIDEO-mode landmarker PER HAND: video mode tracks landmarks between frames and only
+  // reruns the expensive palm-detection stage on (re)acquisition — but that needs each
+  // instance to see a temporally coherent stream, so each hand gets its own instance + a
+  // smoothly-following crop. (IMAGE mode redetected the palm every call = the FPS drop.)
+  const landmarkers = { L: null, R: null };
   let rest = null;               // per-side rest data
   let frameCount = 0;
   const canvases = { L: mkCanvas(), R: mkCanvas() };
   const last = { L: null, R: null };   // last hand worldLandmarks per side
+  const crop = { L: { x: -1, y: -1, s: 0 }, R: { x: -1, y: -1, s: 0 } };  // smoothed crop state
 
   const va = new THREE.Vector3();
   const vb = new THREE.Vector3();
@@ -40,12 +45,14 @@ export function initHands(ctx) {
   }
 
   async function ensure(vision, files) {
-    if (landmarker) return;
-    landmarker = await vision.HandLandmarker.createFromOptions(files, {
+    if (landmarkers.L) return;
+    const make = () => vision.HandLandmarker.createFromOptions(files, {
       baseOptions: { modelAssetPath: '/models/hand_landmarker.task', delegate: 'GPU' },
-      runningMode: 'IMAGE',
+      runningMode: 'VIDEO',
       numHands: 1,
     });
+    landmarkers.L = await make();
+    landmarkers.R = await make();
   }
 
   // rest capture — MUST run while the skeleton is in bind pose (puppet.resetTracking guarantees it)
@@ -135,11 +142,11 @@ export function initHands(ctx) {
     return qGoalLocal.copy(restLocalQ).multiply(clamped);
   }
 
-  // per-phalanx flexion range (palmward-positive) + lateral swing allowance
+  // per-phalanx flexion range (palmward-positive) + lateral swing allowance (+20% loosened)
   const FLEX = {
-    1: { min: -0.17, max: 1.75, swing: 0.35 },   // knuckle: some abduction
-    2: { min: -0.09, max: 1.85, swing: 0.15 },
-    3: { min: -0.09, max: 1.85, swing: 0.15 },
+    1: { min: -0.20, max: 2.10, swing: 0.42 },   // knuckle: some abduction
+    2: { min: -0.11, max: 2.22, swing: 0.18 },
+    3: { min: -0.11, max: 2.22, swing: 0.18 },
   };
   function fingerLimits(seg, flexSign) {
     const f = FLEX[seg] || FLEX[2];
@@ -160,17 +167,27 @@ export function initHands(ctx) {
     return out.set(sx * lm.x, -lm.y, -lm.z);
   }
 
-  // crop around a normalized image point, run the detector, return worldLandmarks or null
+  // crop around a normalized image point, run this side's tracker, return worldLandmarks or null.
+  // The crop FOLLOWS the wrist smoothly (lerped center, size quantized to 32px steps) so the
+  // per-side video stream stays coherent enough for landmark tracking to hold.
   function detectAt(video, nx, ny, sizePx, side) {
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) return null;
-    const s = Math.max(72, Math.min(sizePx, 360));
-    const x = Math.max(0, Math.min(vw - s, nx * vw - s / 2));
-    const y = Math.max(0, Math.min(vh - s, ny * vh - s / 2));
+    const c = crop[side];
+    const sRaw = Math.max(72, Math.min(sizePx, 360));
+    const sQ = Math.round(sRaw / 32) * 32;
+    if (c.s === 0 || Math.abs(sQ - c.s) >= 64) c.s = sQ;      // hysteresis on size
+    const tx = nx * vw, ty = ny * vh;
+    if (c.x < 0) { c.x = tx; c.y = ty; }
+    c.x += (tx - c.x) * 0.5;                                   // smooth follow
+    c.y += (ty - c.y) * 0.5;
+    const s = c.s;
+    const x = Math.max(0, Math.min(vw - s, c.x - s / 2));
+    const y = Math.max(0, Math.min(vh - s, c.y - s / 2));
     const cv = canvases[side];
     cv.getContext('2d').drawImage(video, x, y, s, s, 0, 0, CROP_PX, CROP_PX);
     try {
-      const res = landmarker.detect(cv);
+      const res = landmarkers[side].detectForVideo(cv, performance.now());
       return (res && res.worldLandmarks && res.worldLandmarks[0]) || null;
     } catch (e) { return null; }
   }
@@ -239,10 +256,13 @@ export function initHands(ctx) {
   return {
     ensure,
     captureRest,
-    reset() { last.L = null; last.R = null; frameCount = 0; },
+    reset() {
+      last.L = null; last.R = null; frameCount = 0;
+      crop.L = { x: -1, y: -1, s: 0 }; crop.R = { x: -1, y: -1, s: 0 };
+    },
     // called each new video frame AFTER limbs are applied. poseRes = pose landmarker result.
     track(video, poseRes, mirror, kBase) {
-      if (!landmarker || !rest) return;
+      if (!landmarkers.L || !rest) return;
       const img = poseRes && poseRes.landmarks && poseRes.landmarks[0];   // normalized image pts
       if (!img) { applySide('Left', null, 0, kBase); applySide('Right', null, 0, kBase); return; }
       const sx = mirror ? -1 : 1;
