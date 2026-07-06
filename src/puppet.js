@@ -14,6 +14,10 @@ function chainTable(mirror) {
   const R = mirror ? 'Left' : 'Right';
   return [
     ['Spine',        'Spine1',        'MIDHIP', 'MIDSHOULDER'],
+    // clavicles: virtual sternum -> shoulder landmark (hunch/protraction/independence).
+    // MUST precede the Arm chains (parent-before-child application order).
+    [`${L}Shoulder`, `${L}Arm`,       'VSTERNUM', 11],
+    [`${R}Shoulder`, `${R}Arm`,       'VSTERNUM', 12],
     [`${L}Arm`,      `${L}ForeArm`,   11, 13],
     [`${L}ForeArm`,  `${L}Hand`,      13, 15],
     [`${R}Arm`,      `${R}ForeArm`,   12, 14],
@@ -146,6 +150,7 @@ export function initPuppet(ctx) {
     hands.captureRest();      // hand/finger rest data, same bind-pose guarantee
     hands.reset();
     ghost.reset();
+    sternumLen = 0;
     groundOffset = 0;
     prevLms = null;
     swapCooldown = { legs: 0, arms: 0, torso: 0 };
@@ -205,12 +210,28 @@ export function initPuppet(ctx) {
   // mirror OFF keeps subject-left on character-left, which sits at world +X (x -> +x).
   // Z is monocular depth = the noisiest axis; attenuate it so depth jitter can't scissor the legs.
   const Z_ATTEN = 0.65;
+  // virtual sternum: midHip + spineDir * (slow-EMA rest length). A fixed-length reference
+  // lets symmetric shrugs READ (against midShoulder they'd cancel: the reference would rise too).
+  const vSternum = new THREE.Vector3();
+  let sternumLen = 0;
   function lmVec(lms, idx, out, mirror) {
     const sx = mirror ? -1 : 1;
     if (idx === 'MIDHIP') return out.set(sx * (lms[23].x + lms[24].x) / 2, -(lms[23].y + lms[24].y) / 2, -Z_ATTEN * (lms[23].z + lms[24].z) / 2);
     if (idx === 'MIDSHOULDER') return out.set(sx * (lms[11].x + lms[12].x) / 2, -(lms[11].y + lms[12].y) / 2, -Z_ATTEN * (lms[11].z + lms[12].z) / 2);
+    if (idx === 'VSTERNUM') return out.copy(vSternum);
     const l = lms[idx];
     return out.set(sx * l.x, -l.y, -Z_ATTEN * l.z);
+  }
+  const _mh = new THREE.Vector3();
+  const _ms = new THREE.Vector3();
+  function updateSternum(lms, mirror) {
+    lmVec(lms, 'MIDHIP', _mh, mirror);
+    lmVec(lms, 'MIDSHOULDER', _ms, mirror);
+    _ms.sub(_mh);
+    const len = _ms.length();
+    if (len < 1e-4) return;
+    sternumLen = sternumLen === 0 ? len : sternumLen + (len - sternumLen) * 0.02;  // ~4s EMA
+    vSternum.copy(_mh).addScaledVector(_ms.normalize(), sternumLen);
   }
 
   // per-landmark confidence; below this a chain is treated as OCCLUDED
@@ -322,6 +343,8 @@ export function initPuppet(ctx) {
       }
     }
 
+    updateSternum(lms, mirror);   // clavicle reference point for this frame
+
     // pass 1: target dirs + per-chain visibility (occlusion policy decided below)
     const dirs = new Map();
     const rawVis = new Map();
@@ -359,9 +382,17 @@ export function initPuppet(ctx) {
       bone.parent.getWorldQuaternion(pq).invert();
       dTarget.applyQuaternion(pq).normalize();
       qAlign.setFromUnitVectors(r.dRestParent, dTarget);
+      const isShoulder = suffix.includes('Shoulder');
+      if (isShoulder) {
+        // clavicles are short-throw joints: cap deviation ~35deg (also tames landmark noise
+        // amplified by the short bone)
+        if (qAlign.w < 0) { qAlign.x *= -1; qAlign.y *= -1; qAlign.z *= -1; qAlign.w *= -1; }
+        const a = 2 * Math.acos(Math.min(1, qAlign.w));
+        if (a > 0.62) qAlign.slerp(new THREE.Quaternion(), 1 - 0.62 / a);
+      }
       qGoal.copy(qAlign).multiply(r.qLocal);
-      // legs get extra smoothing: their z-noise is what reads as crab-walk crossing
-      const k = /Leg|Foot/.test(suffix) ? kBase * 0.6 : kBase;
+      // legs + clavicles get extra smoothing (z-noise scissoring / short-bone jitter)
+      const k = isShoulder ? kBase * 0.5 : (/Leg|Foot/.test(suffix) ? kBase * 0.6 : kBase);
       bone.quaternion.slerp(qGoal, k);
     }
 

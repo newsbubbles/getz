@@ -99,12 +99,17 @@ export function initGhost() {
       // prior 1: opposite limb, half a period ago (its own real motion, time-shifted)
       const opp = OPPOSITE[suffix];
       if (gait.conf && opp) target = sampleAt(opp, t - gait.T / 2);
-      // prior 2+3: continue own last motion, decaying into gravity neutral
+      // prior 2+3: continue own last motion, decaying into gravity neutral.
+      // Clavicles are the exception: "down" is meaningless for a horizontal bone — the sane
+      // kinematic solve for a lost shoulder is to HOLD its last pose.
       if (!target) {
         const h = hist.get(suffix);
         const lastD = h && h.length ? h[h.length - 1].d : null;
         const age = h && h.length ? t - h[h.length - 1].t : 99;
-        if (lastD) {
+        if (suffix.includes('Shoulder')) {
+          if (!lastD) continue;                  // nothing known: leave the bone as-is
+          target = lastD.clone();
+        } else if (lastD) {
           const settle = Math.min(1, Math.max(0, (age - 0.15) / 0.6));   // 150ms hold, 600ms settle
           target = lastD.clone().lerp(NEUTRAL_DOWN, settle).normalize();
         } else {
