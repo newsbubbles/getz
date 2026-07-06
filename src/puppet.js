@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { initPhysPuppet } from './physpuppet.js';
 import { initHands } from './hands.js';
+import { initGhost } from './ghost.js';
 
 // chains: [boneSuffix, childSuffix, lmA, lmB] — lm indices are SUBJECT-side (MediaPipe):
 // 11/12 L/R shoulder, 13/14 L/R elbow, 15/16 L/R wrist, 23/24 L/R hip, 25/26 knee, 27/28 ankle.
@@ -40,6 +41,8 @@ export function initPuppet(ctx) {
   physEl.onchange = () => { phys.setEnabled(physEl.checked && ctx.mode === 'puppet'); };
   const handsEl = document.getElementById('hands');
   const hands = initHands(ctx);
+  const ghost = initGhost();
+  const bodyFwd = new THREE.Vector3();
   const statusEl = document.getElementById('puppetStatus');
 
   for (const name of ['walk_a', 'walk_b', 'walk_c', 'walk_d', 'walk_e', 'walk_a_hd', 'walk_d_hd']) {
@@ -142,6 +145,7 @@ export function initPuppet(ctx) {
     captureRest();            // ...so rest data (once-latched) is captured from bind, not mid-walk
     hands.captureRest();      // hand/finger rest data, same bind-pose guarantee
     hands.reset();
+    ghost.reset();
     groundOffset = 0;
     prevLms = null;
     swapCooldown = { legs: 0, arms: 0, torso: 0 };
@@ -211,9 +215,9 @@ export function initPuppet(ctx) {
 
   // per-landmark confidence; below this a chain is treated as OCCLUDED
   const MIN_VIS = 0.5;
-  function chainVisible(lms, A, B) {
+  function chainVis(lms, A, B) {
     const vis = (i) => (typeof i === 'number' && lms[i].visibility !== undefined ? lms[i].visibility : 1);
-    return vis(A) >= MIN_VIS && vis(B) >= MIN_VIS;
+    return Math.min(vis(A), vis(B));
   }
 
   // ---- PROFILE FIX 1: left/right identity de-swapper -----------------------------------
@@ -251,10 +255,6 @@ export function initPuppet(ctx) {
     return lms;
   }
 
-  const OPPOSITE = {
-    LeftArm: 'RightArm', RightArm: 'LeftArm', LeftForeArm: 'RightForeArm', RightForeArm: 'LeftForeArm',
-    LeftUpLeg: 'RightUpLeg', RightUpLeg: 'LeftUpLeg', LeftLeg: 'RightLeg', RightLeg: 'LeftLeg',
-  };
 
   const va = new THREE.Vector3();
   const vb = new THREE.Vector3();
@@ -322,26 +322,27 @@ export function initPuppet(ctx) {
       }
     }
 
-    // pass 1: world-space target dirs for every VISIBLE chain
+    // pass 1: target dirs + per-chain visibility (occlusion policy decided below)
     const dirs = new Map();
+    const rawVis = new Map();
     for (const [suffix, , A, B] of chains) {
-      if (!chainVisible(lms, A, B)) continue;
+      rawVis.set(suffix, chainVis(lms, A, B));
       lmVec(lms, A, va, mirror);
       lmVec(lms, B, vb, mirror);
       const d = vb.clone().sub(va);
-      if (d.lengthSq() > 1e-6) dirs.set(suffix, d);
+      if (d.lengthSq() > 1e-6) dirs.set(suffix, d.normalize());
     }
 
-    // PROFILE FIX 2: anti-phase synthesis — a walking body's occluded far limb mirrors its
-    // visible opposite half a cycle out. Approximate: opposite dir with horizontal flipped.
+    // GHOST LIMBS (assist ON): occluded chains are inferred — gait-phase TIME SHIFT of the
+    // opposite limb's own motion first, kinematic decay into gravity-neutral otherwise,
+    // gate hysteresis + target blending so nothing snaps. assist OFF: drop low-vis chains
+    // entirely (limb holds its last pose).
     if (assist) {
+      bodyFwd.set(0, 0, 1).applyQuaternion(lastTorsoDelta);
+      ghost.fill(chains, dirs, rawVis, video.currentTime, bodyFwd);
+    } else {
       for (const [suffix] of chains) {
-        if (dirs.has(suffix)) continue;
-        const opp = OPPOSITE[suffix];
-        if (!opp || !dirs.has(opp)) continue;
-        const d = dirs.get(opp).clone();
-        d.x = -d.x; d.z = -d.z;           // flip horizontal swing, keep vertical
-        dirs.set(suffix, d);
+        if ((rawVis.get(suffix) ?? 1) < MIN_VIS) dirs.delete(suffix);
       }
     }
 
